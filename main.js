@@ -256,11 +256,29 @@ var DRIVE_API = "https://www.googleapis.com/drive/v3";
 var DRIVE_UPLOAD_API = "https://www.googleapis.com/upload/drive/v3";
 var FOLDER_MIME = "application/vnd.google-apps.folder";
 var CHUNK_SIZE = 4 * 1024 * 1024;
+var REQUEST_TIMEOUT_MS = 45e3;
 function escapeQuery(val) {
   return val.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
 }
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
+}
+function requestUrlWithTimeout(param, timeoutMs = REQUEST_TIMEOUT_MS) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`\u7F51\u7EDC\u8BF7\u6C42\u8D85\u65F6 (${Math.round(timeoutMs / 1e3)}s)`));
+    }, timeoutMs);
+    (0, import_obsidian2.requestUrl)(param).then(
+      (res) => {
+        clearTimeout(timer);
+        resolve(res);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
 }
 var GoogleDriveClient = class {
   constructor(settings, saveDataFn) {
@@ -268,26 +286,35 @@ var GoogleDriveClient = class {
     this.saveDataFn = saveDataFn;
     this.pendingFolders = /* @__PURE__ */ new Map();
   }
-  async authedRequest(param, retries = 3) {
+  async authedRequest(param, retries = 3, timeoutMs = REQUEST_TIMEOUT_MS) {
+    let lastErr = null;
     for (let attempt = 0; attempt <= retries; attempt++) {
-      const token = await ensureAccessToken(this.settings, this.saveDataFn);
-      const headers = {
-        ...param.headers || {},
-        Authorization: `Bearer ${token}`
-      };
-      const resp = await (0, import_obsidian2.requestUrl)({ ...param, headers, throw: false });
-      if (resp.status === 401 && attempt < retries) {
-        this.settings.accessToken = "";
-        this.settings.accessTokenExpiry = 0;
-        continue;
+      try {
+        const token = await ensureAccessToken(this.settings, this.saveDataFn);
+        const headers = {
+          ...param.headers || {},
+          Authorization: `Bearer ${token}`
+        };
+        const resp = await requestUrlWithTimeout({ ...param, headers, throw: false }, timeoutMs);
+        if (resp.status === 401 && attempt < retries) {
+          this.settings.accessToken = "";
+          this.settings.accessTokenExpiry = 0;
+          continue;
+        }
+        if ((resp.status === 429 || resp.status >= 500) && attempt < retries) {
+          await sleep(800 * Math.pow(2, attempt));
+          continue;
+        }
+        return resp;
+      } catch (e) {
+        lastErr = e;
+        if (attempt < retries) {
+          await sleep(1e3 * Math.pow(2, attempt));
+          continue;
+        }
       }
-      if ((resp.status === 429 || resp.status >= 500) && attempt < retries) {
-        await sleep(800 * Math.pow(2, attempt));
-        continue;
-      }
-      return resp;
     }
-    throw new Error("Google Drive \u8BF7\u6C42\u91CD\u8BD5\u591A\u6B21\u540E\u4ECD\u5931\u8D25\u3002");
+    throw lastErr instanceof Error ? lastErr : new Error("Google Drive \u8BF7\u6C42\u91CD\u8BD5\u591A\u6B21\u540E\u4ECD\u5931\u8D25\u3002");
   }
   async testConnection() {
     const resp = await this.authedRequest({
@@ -371,7 +398,7 @@ var GoogleDriveClient = class {
       } while (pageToken);
       return all;
     };
-    const concurrency = Math.max(1, Math.min(6, this.settings.concurrency || 4));
+    const concurrency = Math.max(1, Math.min(4, this.settings.concurrency || 3));
     while (queue.length > 0) {
       const batch = queue.splice(0, concurrency);
       const results = await Promise.all(
@@ -413,38 +440,58 @@ var GoogleDriveClient = class {
     }
     return { files, folders };
   }
+  async ensureSingleSegment(segmentPath, segmentName, parentId, folders) {
+    const cached = folders.get(segmentPath);
+    if (cached) return cached;
+    const inflight = this.pendingFolders.get(segmentPath);
+    if (inflight) return inflight;
+    const task = (async () => {
+      const created = await this.createFolder(segmentName, parentId);
+      folders.set(segmentPath, created);
+      return created;
+    })();
+    this.pendingFolders.set(segmentPath, task);
+    try {
+      return await task;
+    } finally {
+      this.pendingFolders.delete(segmentPath);
+    }
+  }
   async ensureRemoteFolderPath(relFolderPath, rootFolderId, folders) {
     if (!relFolderPath) return rootFolderId;
     const cached = folders.get(relFolderPath);
     if (cached) return cached;
-    const inflight = this.pendingFolders.get(relFolderPath);
-    if (inflight) return inflight;
-    const task = (async () => {
-      const parts = relFolderPath.split("/");
-      let currentPath = "";
-      let parentId = rootFolderId;
-      for (const part of parts) {
-        currentPath = currentPath ? `${currentPath}/${part}` : part;
-        let existing = folders.get(currentPath);
-        if (!existing) {
-          const segInflight = this.pendingFolders.get(currentPath);
-          if (segInflight && currentPath !== relFolderPath) {
-            existing = await segInflight;
-          } else {
-            existing = await this.createFolder(part, parentId);
-            folders.set(currentPath, existing);
-          }
-        }
-        parentId = existing;
-      }
-      return parentId;
-    })();
-    this.pendingFolders.set(relFolderPath, task);
-    try {
-      return await task;
-    } finally {
-      this.pendingFolders.delete(relFolderPath);
+    const parts = relFolderPath.split("/");
+    let currentPath = "";
+    let parentId = rootFolderId;
+    for (const part of parts) {
+      currentPath = currentPath ? `${currentPath}/${part}` : part;
+      parentId = await this.ensureSingleSegment(currentPath, part, parentId, folders);
     }
+    return parentId;
+  }
+  async putWithRetry(url, body, headers, retries = 2) {
+    let lastErr = null;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      try {
+        const resp = await requestUrlWithTimeout(
+          { url, method: "PUT", headers, body, throw: false },
+          6e4
+        );
+        if ((resp.status === 429 || resp.status >= 500) && attempt < retries) {
+          await sleep(1e3 * Math.pow(2, attempt));
+          continue;
+        }
+        return resp;
+      } catch (e) {
+        lastErr = e;
+        if (attempt < retries) {
+          await sleep(1200 * Math.pow(2, attempt));
+          continue;
+        }
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error("PUT \u4E0A\u4F20\u8D85\u65F6\u6216\u65AD\u5F00\u3002");
   }
   async uploadFile(relPath, data, existingRemoteId, rootFolderId, folders) {
     const slashIdx = relPath.lastIndexOf("/");
@@ -464,84 +511,90 @@ var GoogleDriveClient = class {
       return this.parseUploadResult(resp.json);
     }
     if (existingRemoteId && data.byteLength <= CHUNK_SIZE) {
-      const resp = await this.authedRequest({
-        url: `${DRIVE_UPLOAD_API}/files/${encodeURIComponent(existingRemoteId)}?uploadType=media&fields=id,md5Checksum,modifiedTime,size`,
-        method: "PATCH",
-        headers: { "Content-Type": "application/octet-stream" },
-        body: data
-      });
+      const resp = await this.authedRequest(
+        {
+          url: `${DRIVE_UPLOAD_API}/files/${encodeURIComponent(existingRemoteId)}?uploadType=media&fields=id,md5Checksum,modifiedTime,size`,
+          method: "PATCH",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: data
+        },
+        3,
+        6e4
+      );
       if (resp.status < 200 || resp.status >= 300) {
         throw new Error(`\u66F4\u65B0\u6587\u4EF6 "${relPath}" \u5931\u8D25 (${resp.status}): ${resp.text}`);
       }
       return this.parseUploadResult(resp.json);
     }
-    let initUrl;
-    let initMethod;
-    let initBody;
-    if (existingRemoteId) {
-      initUrl = `${DRIVE_UPLOAD_API}/files/${encodeURIComponent(existingRemoteId)}?uploadType=resumable&fields=id,md5Checksum,modifiedTime,size`;
-      initMethod = "PATCH";
-      initBody = JSON.stringify({});
-    } else {
-      const parentId = await this.ensureRemoteFolderPath(parentRel, rootFolderId, folders);
-      initUrl = `${DRIVE_UPLOAD_API}/files?uploadType=resumable&fields=id,md5Checksum,modifiedTime,size`;
-      initMethod = "POST";
-      initBody = JSON.stringify({ name: fileName, parents: [parentId] });
-    }
-    const initResp = await this.authedRequest({
-      url: initUrl,
-      method: initMethod,
-      headers: {
-        "Content-Type": "application/json; charset=UTF-8",
-        "X-Upload-Content-Type": "application/octet-stream",
-        "X-Upload-Content-Length": String(data.byteLength)
-      },
-      body: initBody
-    });
-    if (initResp.status < 200 || initResp.status >= 300) {
-      throw new Error(`\u521D\u59CB\u5316\u4E0A\u4F20 "${relPath}" \u5931\u8D25 (${initResp.status}): ${initResp.text}`);
-    }
-    const uploadUrl = initResp.headers["location"] || initResp.headers["Location"];
-    if (!uploadUrl) {
-      throw new Error(`\u521D\u59CB\u5316\u4E0A\u4F20 "${relPath}" \u672A\u8FD4\u56DE Location \u5934\u3002`);
-    }
-    const total = data.byteLength;
-    if (total <= CHUNK_SIZE) {
-      const putResp = await (0, import_obsidian2.requestUrl)({
-        url: uploadUrl,
-        method: "PUT",
-        headers: { "Content-Type": "application/octet-stream" },
-        body: data,
-        throw: false
-      });
-      if (putResp.status < 200 || putResp.status >= 300) {
-        throw new Error(`\u4E0A\u4F20\u6587\u4EF6\u5185\u5BB9 "${relPath}" \u5931\u8D25 (${putResp.status}): ${putResp.text}`);
+    let lastErr = null;
+    for (let sessionAttempt = 0; sessionAttempt < 2; sessionAttempt++) {
+      try {
+        let initUrl;
+        let initMethod;
+        let initBody;
+        if (existingRemoteId) {
+          initUrl = `${DRIVE_UPLOAD_API}/files/${encodeURIComponent(existingRemoteId)}?uploadType=resumable&fields=id,md5Checksum,modifiedTime,size`;
+          initMethod = "PATCH";
+          initBody = JSON.stringify({});
+        } else {
+          const parentId = await this.ensureRemoteFolderPath(parentRel, rootFolderId, folders);
+          initUrl = `${DRIVE_UPLOAD_API}/files?uploadType=resumable&fields=id,md5Checksum,modifiedTime,size`;
+          initMethod = "POST";
+          initBody = JSON.stringify({ name: fileName, parents: [parentId] });
+        }
+        const initResp = await this.authedRequest({
+          url: initUrl,
+          method: initMethod,
+          headers: {
+            "Content-Type": "application/json; charset=UTF-8",
+            "X-Upload-Content-Type": "application/octet-stream",
+            "X-Upload-Content-Length": String(data.byteLength)
+          },
+          body: initBody
+        });
+        if (initResp.status < 200 || initResp.status >= 300) {
+          throw new Error(`\u521D\u59CB\u5316\u4E0A\u4F20 "${relPath}" \u5931\u8D25 (${initResp.status}): ${initResp.text}`);
+        }
+        const uploadUrl = initResp.headers["location"] || initResp.headers["Location"];
+        if (!uploadUrl) {
+          throw new Error(`\u521D\u59CB\u5316\u4E0A\u4F20 "${relPath}" \u672A\u8FD4\u56DE Location \u5934\u3002`);
+        }
+        const total = data.byteLength;
+        if (total <= CHUNK_SIZE) {
+          const putResp = await this.putWithRetry(uploadUrl, data, {
+            "Content-Type": "application/octet-stream"
+          });
+          if (putResp.status < 200 || putResp.status >= 300) {
+            throw new Error(`\u4E0A\u4F20 "${relPath}" \u5931\u8D25 (${putResp.status}): ${putResp.text}`);
+          }
+          return this.parseUploadResult(putResp.json);
+        }
+        let offset = 0;
+        while (offset < total) {
+          const end = Math.min(offset + CHUNK_SIZE, total);
+          const chunk = data.slice(offset, end);
+          const putResp = await this.putWithRetry(uploadUrl, chunk, {
+            "Content-Type": "application/octet-stream",
+            "Content-Range": `bytes ${offset}-${end - 1}/${total}`
+          });
+          if (putResp.status === 200 || putResp.status === 201) {
+            return this.parseUploadResult(putResp.json);
+          }
+          if (putResp.status !== 308) {
+            throw new Error(`\u5206\u7247\u4E0A\u4F20 "${relPath}" \u5931\u8D25 (${putResp.status}): ${putResp.text}`);
+          }
+          offset = end;
+        }
+        throw new Error(`\u5206\u7247\u4E0A\u4F20 "${relPath}" \u672A\u6536\u5230\u5B8C\u6210\u54CD\u5E94\u3002`);
+      } catch (e) {
+        lastErr = e;
+        if (sessionAttempt === 0) {
+          await sleep(1500);
+          continue;
+        }
       }
-      return this.parseUploadResult(putResp.json);
     }
-    let offset = 0;
-    while (offset < total) {
-      const end = Math.min(offset + CHUNK_SIZE, total);
-      const chunk = data.slice(offset, end);
-      const putResp = await (0, import_obsidian2.requestUrl)({
-        url: uploadUrl,
-        method: "PUT",
-        headers: {
-          "Content-Type": "application/octet-stream",
-          "Content-Range": `bytes ${offset}-${end - 1}/${total}`
-        },
-        body: chunk,
-        throw: false
-      });
-      if (putResp.status === 200 || putResp.status === 201) {
-        return this.parseUploadResult(putResp.json);
-      }
-      if (putResp.status !== 308) {
-        throw new Error(`\u5206\u7247\u4E0A\u4F20 "${relPath}" \u5931\u8D25 (${putResp.status}): ${putResp.text}`);
-      }
-      offset = end;
-    }
-    throw new Error(`\u5206\u7247\u4E0A\u4F20 "${relPath}" \u672A\u6536\u5230\u5B8C\u6210\u54CD\u5E94\u3002`);
+    throw lastErr instanceof Error ? lastErr : new Error(`\u4E0A\u4F20 "${relPath}" \u5931\u8D25\u3002`);
   }
   parseUploadResult(json) {
     return {
@@ -552,10 +605,14 @@ var GoogleDriveClient = class {
     };
   }
   async downloadFile(remoteId) {
-    const resp = await this.authedRequest({
-      url: `${DRIVE_API}/files/${encodeURIComponent(remoteId)}?alt=media`,
-      method: "GET"
-    });
+    const resp = await this.authedRequest(
+      {
+        url: `${DRIVE_API}/files/${encodeURIComponent(remoteId)}?alt=media`,
+        method: "GET"
+      },
+      3,
+      9e4
+    );
     if (resp.status < 200 || resp.status >= 300) {
       throw new Error(`\u4E0B\u8F7D\u4E91\u7AEF\u6587\u4EF6 (${remoteId}) \u5931\u8D25 (${resp.status}): ${resp.text}`);
     }
@@ -777,8 +834,15 @@ var GDriveSyncSettingTab = class extends import_obsidian3.PluginSettingTab {
         await this.plugin.savePluginData();
       });
     });
-    new import_obsidian3.Setting(containerEl).setName("\u624B\u52A8\u64CD\u4F5C").setDesc("\u7ACB\u5373\u89E6\u53D1\u540C\u6B65\uFF0C\u6216\u5728\u6392\u969C\u65F6\u6E05\u7A7A\u672C\u5730\u540C\u6B65\u72B6\u6001\u5FEB\u7167\uFF08\u4E0D\u4F1A\u5220\u9664\u4EFB\u4F55\u7B14\u8BB0\uFF09\u3002").addButton(
-      (btn) => btn.setButtonText("\u7ACB\u5373\u540C\u6B65").setCta().onClick(async () => {
+    new import_obsidian3.Setting(containerEl).setName("\u624B\u52A8\u64CD\u4F5C").setDesc(
+      this.plugin.isSyncing ? `\u6B63\u5728\u540C\u6B65\uFF1A${this.plugin.lastProgressText}` : "\u7ACB\u5373\u89E6\u53D1\u540C\u6B65\uFF08\u5C0F\u6587\u4EF6/\u7B14\u8BB0\u4F18\u5148\uFF0C\u6BCF 20 \u4E2A\u6587\u4EF6\u81EA\u52A8\u4FDD\u5B58\u65AD\u70B9\uFF09\u3002"
+    ).addButton(
+      (btn) => btn.setButtonText(this.plugin.isSyncing ? "\u505C\u6B62\u540C\u6B65" : "\u7ACB\u5373\u540C\u6B65").setCta().onClick(async () => {
+        if (this.plugin.isSyncing) {
+          this.plugin.cancelSync();
+          this.display();
+          return;
+        }
         await this.plugin.triggerSync(false);
         this.display();
       })
@@ -1037,7 +1101,7 @@ async function runPool(items, concurrency, worker) {
   });
   await Promise.all(runners);
 }
-async function runTwoWaySync(app, pluginData, saveDataFn, onProgress) {
+async function runTwoWaySync(app, pluginData, saveDataFn, onProgress, shouldCancel) {
   const settings = pluginData.settings;
   const configDir = app.vault.configDir;
   const client = new GoogleDriveClient(settings, saveDataFn);
@@ -1078,9 +1142,14 @@ async function runTwoWaySync(app, pluginData, saveDataFn, onProgress) {
     ...remoteFiles.keys(),
     ...Object.keys(prevState)
   ]);
-  const pathList = Array.from(allPaths).sort();
-  const concurrency = Math.max(1, Math.min(6, settings.concurrency || 4));
+  const pathList = Array.from(allPaths).sort((a, b) => {
+    const sa = localFiles.get(a)?.size ?? remoteFiles.get(a)?.size ?? 0;
+    const sb = localFiles.get(b)?.size ?? remoteFiles.get(b)?.size ?? 0;
+    return sa - sb || a.localeCompare(b);
+  });
+  const concurrency = Math.max(1, Math.min(4, settings.concurrency || 3));
   let processed = 0;
+  let dirtySinceSave = 0;
   const uploadLocalToRemote = async (relPath, local, existingRemoteId, cachedBuf, cachedMd5) => {
     const buf = cachedBuf ?? await app.vault.adapter.readBinary(relPath);
     const localMd5 = cachedMd5 ?? md5Buffer(buf);
@@ -1119,6 +1188,7 @@ async function runTwoWaySync(app, pluginData, saveDataFn, onProgress) {
     log(`\u2193 \u4E0B\u8F7D: ${relPath}`);
   };
   await runPool(pathList, concurrency, async (relPath) => {
+    if (shouldCancel?.()) return;
     try {
       const local = localFiles.get(relPath);
       const remote = remoteFiles.get(relPath);
@@ -1221,8 +1291,13 @@ async function runTwoWaySync(app, pluginData, saveDataFn, onProgress) {
       log(`\u2717 \u5931\u8D25 ${relPath}: ${msg}`);
     } finally {
       processed++;
-      if (processed % 25 === 0) {
-        onProgress?.(`\u540C\u6B65\u8FDB\u5EA6 ${processed}/${pathList.length}...`);
+      dirtySinceSave++;
+      onProgress?.(`(${processed}/${pathList.length}) ${relPath.split("/").pop() || relPath}`);
+      if (dirtySinceSave >= 20) {
+        dirtySinceSave = 0;
+        pluginData.lastSyncState = nextState;
+        pluginData.lastSyncLog = logs.slice(-80);
+        await saveDataFn();
       }
     }
   });
@@ -1270,6 +1345,8 @@ var FreyaGDriveSyncPlugin = class extends import_obsidian5.Plugin {
     super(...arguments);
     this.pluginData = { ...DEFAULT_PLUGIN_DATA, settings: { ...DEFAULT_SETTINGS } };
     this.isSyncing = false;
+    this.lastProgressText = "";
+    this.cancelRequested = false;
     this.statusBarEl = null;
     this.ribbonIconEl = null;
     this.autoSyncTimerId = null;
@@ -1344,9 +1421,15 @@ var FreyaGDriveSyncPlugin = class extends import_obsidian5.Plugin {
       this.statusBarEl.setText(text);
     }
   }
+  cancelSync() {
+    if (this.isSyncing) {
+      this.cancelRequested = true;
+      new import_obsidian5.Notice("\u6B63\u5728\u505C\u6B62\u540C\u6B65\uFF08\u5DF2\u5B8C\u6210\u7684\u6587\u4EF6\u5DF2\u4FDD\u5B58\u65AD\u70B9\uFF09...");
+    }
+  }
   async triggerSync(silent) {
     if (this.isSyncing) {
-      if (!silent) new import_obsidian5.Notice("Google Drive \u6B63\u5728\u540C\u6B65\u4E2D\uFF0C\u8BF7\u7A0D\u5019...");
+      if (!silent) new import_obsidian5.Notice(`Google Drive \u6B63\u5728\u540C\u6B65\uFF1A${this.lastProgressText || "\u8BF7\u7A0D\u5019..."}`);
       return;
     }
     if (!this.pluginData.settings.clientId || !this.pluginData.settings.refreshToken) {
@@ -1354,6 +1437,8 @@ var FreyaGDriveSyncPlugin = class extends import_obsidian5.Plugin {
       return;
     }
     this.isSyncing = true;
+    this.cancelRequested = false;
+    this.lastProgressText = "\u8FDE\u63A5\u4E2D...";
     this.ribbonIconEl?.addClass("gdrive-sync-spinning");
     this.updateStatusBar("GDrive \u540C\u6B65\u4E2D...");
     if (!silent) new import_obsidian5.Notice("\u5F00\u59CB\u540C\u6B65 Google Drive...");
@@ -1362,9 +1447,15 @@ var FreyaGDriveSyncPlugin = class extends import_obsidian5.Plugin {
         this.app,
         this.pluginData,
         () => this.savePluginData(),
-        (msg) => this.updateStatusBar(`GDrive: ${msg.slice(0, 28)}`)
+        (msg) => {
+          this.lastProgressText = msg;
+          this.updateStatusBar(`GDrive: ${msg.slice(0, 32)}`);
+        },
+        () => this.cancelRequested
       );
-      const summary = `\u540C\u6B65\u5B8C\u6210\uFF1A\u2191${stats.uploaded} \u2193${stats.downloaded}` + (stats.deletedLocal + stats.trashedRemote > 0 ? ` \xD7${stats.deletedLocal + stats.trashedRemote}` : "") + (stats.conflicts > 0 ? ` \u51B2\u7A81${stats.conflicts}` : "") + (stats.errors.length > 0 ? ` \u5931\u8D25${stats.errors.length}` : "");
+      const prefix = this.cancelRequested ? "\u5DF2\u505C\u6B62\uFF08\u5DF2\u4FDD\u5B58\u65AD\u70B9\uFF09\uFF1A" : "\u540C\u6B65\u5B8C\u6210\uFF1A";
+      const summary = `${prefix}\u2191${stats.uploaded} \u2193${stats.downloaded}` + (stats.deletedLocal + stats.trashedRemote > 0 ? ` \xD7${stats.deletedLocal + stats.trashedRemote}` : "") + (stats.conflicts > 0 ? ` \u51B2\u7A81${stats.conflicts}` : "") + (stats.errors.length > 0 ? ` \u5931\u8D25${stats.errors.length}` : "");
+      this.lastProgressText = summary;
       this.updateStatusBar(`GDrive ${(/* @__PURE__ */ new Date()).toLocaleTimeString().slice(0, 5)}`);
       const hasChanges = stats.uploaded + stats.downloaded + stats.deletedLocal + stats.trashedRemote + stats.conflicts + stats.errors.length > 0;
       if (!silent || hasChanges) {
@@ -1372,10 +1463,12 @@ var FreyaGDriveSyncPlugin = class extends import_obsidian5.Plugin {
       }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
+      this.lastProgressText = `\u5931\u8D25: ${msg}`;
       this.updateStatusBar("GDrive \u540C\u6B65\u5931\u8D25");
       new import_obsidian5.Notice(`Google Drive \u540C\u6B65\u5931\u8D25\uFF1A${msg}`, 8e3);
     } finally {
       this.isSyncing = false;
+      this.cancelRequested = false;
       this.ribbonIconEl?.removeClass("gdrive-sync-spinning");
     }
   }
