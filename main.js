@@ -225,11 +225,12 @@ function exportMobileConfig(settings) {
   return CONFIG_PREFIX + base64UrlEncode(bytes);
 }
 function parseMobileConfig(raw) {
-  const trimmed = raw.trim();
-  if (!trimmed.startsWith(CONFIG_PREFIX)) {
-    throw new Error("\u914D\u7F6E\u4E32\u683C\u5F0F\u4E0D\u6B63\u786E\uFF08\u5E94\u4EE5 FREYA-GDRIVE-SYNC: \u5F00\u5934\uFF09\u3002");
+  const cleaned = raw.replace(/[\s\u200B-\u200D\uFEFF]+/g, "");
+  const idx = cleaned.indexOf(CONFIG_PREFIX);
+  if (idx < 0) {
+    throw new Error("\u672A\u68C0\u6D4B\u5230 FREYA-GDRIVE-SYNC: \u914D\u7F6E\u4E32\uFF0C\u8BF7\u5148\u5728\u7535\u8111\u7AEF\u70B9\u51FB\u300C\u590D\u5236\u914D\u7F6E\u4E32\u300D\u518D\u7C98\u8D34\u6216\u4F7F\u7528\u300C\u4ECE\u526A\u8D34\u677F\u5BFC\u5165\u300D\u3002");
   }
-  const b64 = trimmed.slice(CONFIG_PREFIX.length).replace(/-/g, "+").replace(/_/g, "/");
+  const b64 = cleaned.slice(idx + CONFIG_PREFIX.length).replace(/-/g, "+").replace(/_/g, "/");
   const pad = b64.length % 4 === 0 ? "" : "=".repeat(4 - b64.length % 4);
   const binary = atob(b64 + pad);
   const bytes = new Uint8Array(binary.length);
@@ -684,25 +685,49 @@ var GDriveSyncSettingTab = class extends import_obsidian3.PluginSettingTab {
         new import_obsidian3.Notice("\u5DF2\u590D\u5236\u914D\u7F6E\u4E32\u5230\u526A\u8D34\u677F\uFF01\u8BF7\u59A5\u5584\u4FDD\u7BA1\u52FF\u5916\u6CC4\u3002");
       })
     );
-    new import_obsidian3.Setting(containerEl).setName("\u5BFC\u5165\u914D\u7F6E\u4E32\uFF08iPhone \u63A8\u8350\uFF09").setDesc("\u7C98\u8D34\u4ECE\u7535\u8111\u7AEF\u5BFC\u51FA\u7684 FREYA-GDRIVE-SYNC:... \u5B57\u7B26\u4E32\u3002").addText(
-      (text) => text.setPlaceholder("\u7C98\u8D34 FREYA-GDRIVE-SYNC:...").setValue(this.importConfigInput).onChange((v) => {
-        this.importConfigInput = v;
-      })
-    ).addButton(
-      (btn) => btn.setButtonText("\u5BFC\u5165").onClick(async () => {
+    let importInputEl = null;
+    const doImportConfig = async (rawStr) => {
+      try {
+        const imported = parseMobileConfig(rawStr);
+        Object.assign(settings, imported);
+        this.importConfigInput = "";
+        if (importInputEl) importInputEl.value = "";
+        await this.plugin.savePluginData();
+        new import_obsidian3.Notice("\u914D\u7F6E\u4E32\u5BFC\u5165\u6210\u529F\uFF01\u6B63\u5728\u6D4B\u8BD5\u8FDE\u63A5...");
+        const client = new GoogleDriveClient(settings, () => this.plugin.savePluginData());
+        const info = await client.testConnection();
+        new import_obsidian3.Notice(`\u8FDE\u63A5\u6210\u529F\uFF1A${info.email || info.displayName}`);
+        this.display();
+      } catch (e) {
+        new import_obsidian3.Notice(`\u5BFC\u5165\u5931\u8D25\uFF1A${e instanceof Error ? e.message : String(e)}`, 8e3);
+      }
+    };
+    new import_obsidian3.Setting(containerEl).setName("\u4ECE\u526A\u8D34\u677F\u4E00\u952E\u5BFC\u5165\uFF08iPhone \u6700\u63A8\u8350\uFF09").setDesc("\u5148\u5728\u5FAE\u4FE1/\u5907\u5FD8\u5F55\u91CC\u590D\u5236\u6574\u6BB5 FREYA-GDRIVE-SYNC:... \u914D\u7F6E\u4E32\uFF0C\u518D\u76F4\u63A5\u70B9\u6B64\u6309\u94AE\u3002").addButton(
+      (btn) => btn.setButtonText("\u4ECE\u526A\u8D34\u677F\u5BFC\u5165").setCta().onClick(async () => {
         try {
-          const imported = parseMobileConfig(this.importConfigInput);
-          Object.assign(settings, imported);
-          this.importConfigInput = "";
-          await this.plugin.savePluginData();
-          new import_obsidian3.Notice("\u914D\u7F6E\u4E32\u5BFC\u5165\u6210\u529F\uFF01\u6B63\u5728\u6D4B\u8BD5\u8FDE\u63A5...");
-          const client = new GoogleDriveClient(settings, () => this.plugin.savePluginData());
-          const info = await client.testConnection();
-          new import_obsidian3.Notice(`\u8FDE\u63A5\u6210\u529F\uFF1A${info.email || info.displayName}`);
-          this.display();
+          const clip = await navigator.clipboard.readText();
+          if (!clip) {
+            new import_obsidian3.Notice("\u526A\u8D34\u677F\u4E3A\u7A7A\uFF0C\u8BF7\u5148\u590D\u5236\u7535\u8111\u7AEF\u5BFC\u51FA\u7684\u914D\u7F6E\u4E32\u3002");
+            return;
+          }
+          await doImportConfig(clip);
         } catch (e) {
-          new import_obsidian3.Notice(`\u5BFC\u5165\u5931\u8D25\uFF1A${e instanceof Error ? e.message : String(e)}`, 8e3);
+          new import_obsidian3.Notice(
+            `\u8BFB\u53D6\u526A\u8D34\u677F\u5931\u8D25\uFF08\u8BF7\u5141\u8BB8\u7C98\u8D34\u6743\u9650\uFF0C\u6216\u7C98\u8D34\u5230\u4E0B\u65B9\u8F93\u5165\u6846\uFF09\uFF1A${e instanceof Error ? e.message : String(e)}`,
+            8e3
+          );
         }
+      })
+    );
+    new import_obsidian3.Setting(containerEl).setName("\u624B\u52A8\u7C98\u8D34\u5BFC\u5165\u914D\u7F6E\u4E32\uFF08\u5907\u7528\uFF09").setDesc("\u82E5\u526A\u8D34\u677F\u6743\u9650\u53D7\u9650\uFF0C\u53EF\u7C98\u8D34\u5230\u4E0B\u65B9\u8F93\u5165\u6846\u518D\u70B9\u5BFC\u5165\u3002").addText((text) => {
+      importInputEl = text.inputEl;
+      text.setPlaceholder("\u7C98\u8D34 FREYA-GDRIVE-SYNC:...").setValue(this.importConfigInput).onChange((v) => {
+        this.importConfigInput = v;
+      });
+    }).addButton(
+      (btn) => btn.setButtonText("\u5BFC\u5165").onClick(async () => {
+        const val = (importInputEl?.value || this.importConfigInput || "").trim();
+        await doImportConfig(val);
       })
     );
     containerEl.createEl("h3", { text: "Google OAuth \u6388\u6743\u8BBE\u7F6E" });
