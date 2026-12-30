@@ -1,7 +1,7 @@
 {
   "id": "freya-gdrive-sync",
   "name": "Google Drive Sync",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "minAppVersion": "1.0.0",
   "description": "Free cross-platform (Mac / Windows / iOS / Android) two-way Obsidian vault sync via your own Google Drive OAuth app.",
   "author": "Freya",
