@@ -1,0 +1,48 @@
+.gdrive-sync-status-ok {
+  color: var(--text-success);
+  font-weight: 600;
+}
+
+.gdrive-sync-status-warn {
+  color: var(--text-warning);
+  font-weight: 600;
+}
+
+.gdrive-sync-guide {
+  background: var(--background-secondary);
+  border-radius: 8px;
+  padding: 12px 14px;
+  margin-bottom: 16px;
+  font-size: 0.9em;
+  line-height: 1.6;
+}
+
+.gdrive-sync-guide ol {
+  margin: 6px 0 0 18px;
+  padding: 0;
+}
+
+.gdrive-sync-log-box {
+  background: var(--background-secondary);
+  border-radius: 6px;
+  padding: 10px 12px;
+  max-height: 220px;
+  overflow-y: auto;
+  font-family: var(--font-monospace);
+  font-size: 0.8em;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.gdrive-sync-spinning {
+  animation: gdrive-spin 1.2s linear infinite;
+}
+
+@keyframes gdrive-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
